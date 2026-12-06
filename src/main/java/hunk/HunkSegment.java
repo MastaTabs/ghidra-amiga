@@ -18,6 +18,7 @@ public class HunkSegment {
 	private HunkExtBlock extBlock;
 	
 	private String name;
+	private int hunkNum;
 	
 	HunkSegment() {
 		segBlock = null;
@@ -28,6 +29,7 @@ public class HunkSegment {
 		extBlock = null;
 		
 		name = null;
+		hunkNum = -1;
 	}
 	
 	HunkType getHunkType() {
@@ -58,6 +60,14 @@ public class HunkSegment {
 	
 	String getName() {
 		return name;
+	}
+	
+	int getHunkNum() {
+		return hunkNum;
+	}
+	
+	void setHunkNum(int hunkNum) {
+		this.hunkNum = hunkNum;
 	}
 	
 	public final List<XDefinition> getDefinitions() {

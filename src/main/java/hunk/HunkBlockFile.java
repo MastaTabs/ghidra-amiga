@@ -40,6 +40,10 @@ public class HunkBlockFile {
 
 				blocksList.add(new Pair<>((int)pos, block));
 				
+				if (isExecutable && (block.getHunkType() == HunkType.HUNK_OVERLAY || block.getHunkType() == HunkType.HUNK_BREAK)) {
+					break;
+				}
+				
 				pos = reader.getPointerIndex();
 			}
 		} catch (IOException e) {

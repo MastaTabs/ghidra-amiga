@@ -9,6 +9,9 @@ import ghidra.app.util.bin.BinaryReader;
 class HunkHeaderBlock extends HunkBlock {
 
 	private List<Integer> hunkTable;
+	private int tableSize;
+	private int firstHunk;
+	private int lastHunk;
 
 	HunkHeaderBlock(BinaryReader reader, boolean isExecutable) throws HunkParseError {
 		super(HunkType.HUNK_HEADER, reader);
@@ -37,11 +40,11 @@ class HunkHeaderBlock extends HunkBlock {
 		}
 		
 		try {
-			int tableSize = reader.readNextInt();
-			int firstHunk = reader.readNextInt();
-			int lastHunk = reader.readNextInt();
+			tableSize = reader.readNextInt();
+			firstHunk = reader.readNextInt();
+			lastHunk = reader.readNextInt();
 			
-			if (tableSize < 0 || firstHunk < 0 || lastHunk < 0) {
+			if (tableSize < 0 || firstHunk < 0 || lastHunk < firstHunk || lastHunk >= tableSize) {
 				throw new HunkParseError("HUNK_HEADER invalid table_size or first_hunk or last_hunk");
 			}
 			
@@ -61,5 +64,25 @@ class HunkHeaderBlock extends HunkBlock {
 
 	Integer[] getHunkTable() {
 		return hunkTable.toArray(Integer[]::new);
+	}
+	
+	int getTableSize() {
+		return tableSize;
+	}
+	
+	int getFirstHunk() {
+		return firstHunk;
+	}
+	
+	int getLastHunk() {
+		return lastHunk;
+	}
+	
+	int getHunkSize(int hunkNum) throws HunkParseError {
+		if (hunkNum < firstHunk || hunkNum > lastHunk) {
+			throw new HunkParseError("Hunk number outside header range");
+		}
+ 		
+		return hunkTable.get(hunkNum - firstHunk);
 	}
 }

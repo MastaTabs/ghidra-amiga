@@ -35,6 +35,7 @@ import ghidra.program.model.lang.Language;
 import ghidra.program.model.lang.LanguageCompilerSpecPair;
 import ghidra.program.model.lang.LanguageNotFoundException;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.CodeUnit;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.mem.MemoryBlock;
@@ -112,7 +113,7 @@ public class AmigaHunkLoader extends AbstractLibrarySupportLoader {
 		case TYPE_LOADSEG: 
 		case TYPE_UNIT:
 			try {
-				loadExecutable(imageBase, type == HunkBlockType.TYPE_LOADSEG, hbf, fpa, monitor, mem, log);
+				loadExecutable(imageBase, type == HunkBlockType.TYPE_LOADSEG, hbf, provider, fpa, monitor, mem, log);
 			} catch (Throwable e) {
 				e.printStackTrace();
 				log.appendException(e);
@@ -125,8 +126,8 @@ public class AmigaHunkLoader extends AbstractLibrarySupportLoader {
 		}
 	}
 
-	private static void loadExecutable(Address imageBase, boolean isExecutable, HunkBlockFile hbf, FlatProgramAPI fpa, TaskMonitor monitor, Memory mem, MessageLog log) throws Throwable {
-		BinImage bi = BinFmtHunk.loadImage(hbf, log);
+	private static void loadExecutable(Address imageBase, boolean isExecutable, HunkBlockFile hbf, ByteProvider provider, FlatProgramAPI fpa, TaskMonitor monitor, Memory mem, MessageLog log) throws Throwable {
+		BinImage bi = BinFmtHunk.loadImage(hbf, provider, log);
 		
 		if (bi == null) {
 			return;
@@ -167,6 +168,19 @@ public class AmigaHunkLoader extends AbstractLibrarySupportLoader {
 			relocateSegment(seg, segOffset, datas, mem, fpa, log);
 		}
 		
+		int extraSegStart = lastSectAddress;
+		for (Segment seg : bi.getExtraSegments()) {
+			int size = seg.getSize();
+			if (size == 0) {
+				continue;
+			}
+			
+			int segOffset = lastSectAddress;
+			lastSectAddress += size;
+			ByteArrayInputStream segBytes = new ByteArrayInputStream(seg.getData());
+			AmigaUtils.createSegment(segBytes, fpa, seg.getName(), segOffset, size, true, false, log);
+		}
+		
 		for (Segment seg : bi.getSegments()) {
 			int segOffset = addrs[seg.getId()];
 
@@ -185,6 +199,98 @@ public class AmigaHunkLoader extends AbstractLibrarySupportLoader {
 			AmigaUtils.setFunction(fpa, startAddr, "start", log);
 		
 		addSymbols(bi.getSegments(), fpa.getCurrentProgram().getSymbolTable(), addrs, fpa);
+		annotateStandardOverlay(bi, addrs, extraSegStart, fpa, log);
+	}
+
+	private static void annotateStandardOverlay(BinImage bi, int[] addrs, int extraSegStart, FlatProgramAPI fpa, MessageLog log) throws Throwable {
+		Segment overlaySegment = null;
+		int overlayAddr = extraSegStart;
+		
+		for (Segment seg : bi.getExtraSegments()) {
+			if (seg.getName().equals("overlay")) {
+				overlaySegment = seg;
+				break;
+			}
+			overlayAddr += seg.getSize();
+		}
+		
+		if (overlaySegment == null) {
+			return;
+		}
+		
+		StandardOverlayInfo overlayInfo = StandardOverlayInfo.parse(overlaySegment.getData());
+		if (overlayInfo == null || addrs.length == 0) {
+			return;
+		}
+		
+		SymbolTable st = fpa.getCurrentProgram().getSymbolTable();
+		Address overlayTableAddr = fpa.toAddr(overlayAddr);
+		Address managerBase = fpa.toAddr(addrs[0]);
+		if (bi.getSegments().length == 0 || bi.getSegments()[0].getSize() < 28) {
+			return;
+		}
+		
+		createLabeledDword(fpa, st, managerBase.add(8), "overlay_manager_magic");
+		fpa.getCurrentProgram().getListing().setComment(managerBase.add(8), CodeUnit.EOL_COMMENT,
+			"Standard overlay manager magic ($0000ABCD)");
+		createLabeledDword(fpa, st, managerBase.add(12), "overlay_manager_filehandle");
+		fpa.getCurrentProgram().getListing().setComment(managerBase.add(12), CodeUnit.EOL_COMMENT,
+			"Runtime DOS stream (BCPL pointer)");
+		createLabeledDword(fpa, st, managerBase.add(16), "overlay_manager_overlaytab");
+		fpa.getCurrentProgram().getListing().setComment(managerBase.add(16), CodeUnit.EOL_COMMENT,
+			String.format("Runtime C pointer to overlay table at %s", overlayTableAddr));
+		createLabeledDword(fpa, st, managerBase.add(20), "overlay_manager_hunkbptr");
+		fpa.getCurrentProgram().getListing().setComment(managerBase.add(20), CodeUnit.EOL_COMMENT,
+			String.format("Runtime BCPL pointer to hunk table (%d longwords incl. terminator)", getOverlayHunkTableLongs(bi)));
+		createLabeledDword(fpa, st, managerBase.add(24), "overlay_manager_globvec");
+		fpa.getCurrentProgram().getListing().setComment(managerBase.add(24), CodeUnit.EOL_COMMENT,
+			"Runtime BCPL pointer to DOS global vector");
+		
+		createLabeledDword(fpa, st, overlayTableAddr, "overlay_tree_size");
+		fpa.getCurrentProgram().getListing().setComment(overlayTableAddr, CodeUnit.EOL_COMMENT,
+			String.format("Standard overlay tree size %d", overlayInfo.getTreeSize()));
+		
+		int treeStateCount = Math.max(0, overlayInfo.getTreeSize() - 2);
+		for (int i = 0; i < treeStateCount; ++i) {
+			createLabeledDword(fpa, st, overlayTableAddr.add((i + 1L) * Integer.BYTES),
+				String.format("overlay_tree_state_level_%02d", i + 1));
+		}
+		
+		Address terminatorAddr = overlayTableAddr.add((overlayInfo.getTreeSize() - 1L) * Integer.BYTES);
+		createLabeledDword(fpa, st, terminatorAddr, "overlay_tree_state_terminator");
+		
+		Address entryAddr = overlayTableAddr.add((long) overlayInfo.getTreeSize() * Integer.BYTES);
+		for (int i = 0; i < overlayInfo.getEntries().length; ++i) {
+			StandardOverlayInfo.Entry entry = overlayInfo.getEntries()[i];
+			String prefix = String.format("overlay_ref_%03d", i);
+			createLabeledDword(fpa, st, entryAddr, prefix + "_file_position");
+			createLabeledDword(fpa, st, entryAddr.add(4), prefix + "_reserved0");
+			createLabeledDword(fpa, st, entryAddr.add(8), prefix + "_reserved1");
+			createLabeledDword(fpa, st, entryAddr.add(12), prefix + "_level");
+			createLabeledDword(fpa, st, entryAddr.add(16), prefix + "_ordinate");
+			createLabeledDword(fpa, st, entryAddr.add(20), prefix + "_initial_hunk");
+			createLabeledDword(fpa, st, entryAddr.add(24), prefix + "_symbol_hunk");
+			createLabeledDword(fpa, st, entryAddr.add(28), prefix + "_symbol_offset");
+			fpa.getCurrentProgram().getListing().setComment(entryAddr, CodeUnit.EOL_COMMENT,
+				String.format("module@0x%08X level=%d ordinate=%d hunk=%d+0x%X",
+					entry.getFilePosition(), entry.getOverlayLevel(), entry.getOrdinate(),
+					entry.getSymbolHunk(), entry.getSymbolOffset()));
+			entryAddr = entryAddr.add(8L * Integer.BYTES);
+		}
+	}
+
+	private static int getOverlayHunkTableLongs(BinImage bi) {
+		int maxHunkNum = -1;
+		for (Segment seg : bi.getSegments()) {
+			maxHunkNum = Math.max(maxHunkNum, seg.getNum());
+		}
+		return maxHunkNum + 2;
+	}
+
+	private static void createLabeledDword(FlatProgramAPI fpa, SymbolTable st, Address addr, String label) throws Throwable {
+		DataUtilities.createData(fpa.getCurrentProgram(), addr, DWordDataType.dataType, -1, false,
+			ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
+		st.createLabel(addr, label, SourceType.ANALYSIS);
 	}
 
 	private static void addSymbols(Segment segs[], SymbolTable st, int addrs[], FlatProgramAPI fpa) throws Throwable {

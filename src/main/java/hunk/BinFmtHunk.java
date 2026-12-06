@@ -2,31 +2,42 @@ package hunk;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
+import ghidra.app.util.bin.ByteProvider;
 import ghidra.app.util.importer.MessageLog;
 
 public final class BinFmtHunk {
 
 	public static BinImage loadImage(HunkBlockFile hbf, MessageLog log) {
+		return loadImage(hbf, null, log);
+	}
+	
+	public static BinImage loadImage(HunkBlockFile hbf, ByteProvider provider, MessageLog log) {
 		try {
 			HunkLoadSegFile lsf = new HunkLoadSegFile();
 			lsf.parseBlockFile(hbf);
-			return createImageFromLoadSegFile(lsf);
+			return createImageFromLoadSegFile(lsf, provider);
 		} catch (HunkParseError e) {
 			log.appendException(e);
 			return null;
 		}
 	}
 	
-	private static BinImage createImageFromLoadSegFile(HunkLoadSegFile lsf) throws HunkParseError {
-		int num = 0;
-		
+	private static BinImage createImageFromLoadSegFile(HunkLoadSegFile lsf, ByteProvider provider) throws HunkParseError {
 		BinImage bi = new BinImage();
+		Map<Integer, Segment> segmentsByNum = new HashMap<>();
+		HunkOverlayBlock overlayBlock = lsf.getOverlayBlock();
+		StandardOverlayInfo standardOverlayTable = (overlayBlock != null) ? overlayBlock.getStandardOverlayTable() : null;
 		
-		HunkSegment[] segs = lsf.getSegments();
+		List<HunkSegment> hunkSegments = new ArrayList<>(Arrays.asList(lsf.getSegments()));
+		if (provider != null && standardOverlayTable != null) {
+			hunkSegments.addAll(Arrays.asList(HunkOverlayModules.createSegments(overlayBlock, provider)));
+		}
 		
-		for (HunkSegment seg : segs) {
+		for (HunkSegment seg : hunkSegments) {
 			int size = seg.getSizeLongs() * 4;
 			byte[] data;
 
@@ -50,8 +61,13 @@ public final class BinFmtHunk {
 				throw new HunkParseError(String.format("Unknown Segment Type for BinImage: %d", seg.getHunkType().getValue()));
 			}
 			
-			Segment bs = new Segment(segType, size, data, num++);
+			Segment bs = new Segment(segType, size, data, seg.getHunkNum());
 			bs.setSegmentInfo(seg);
+			
+			if (segmentsByNum.put(seg.getHunkNum(), bs) != null) {
+				throw new HunkParseError("Duplicate hunk number");
+			}
+			
 			bi.addSegment(bs);
 		}
 		
@@ -63,27 +79,36 @@ public final class BinFmtHunk {
 			HunkSymbolBlock[] symbolBlocks = hSeg.getSymbolBlocks();
 			
 			if (relocBlocks != null) {
-				addHunkRelocs(relocBlocks, seg, biSegs);
+				addHunkRelocs(relocBlocks, seg, segmentsByNum);
 			}
 			if(symbolBlocks != null) {
-				addHunkSymbols(symbolBlocks, seg, biSegs);
+				addHunkSymbols(symbolBlocks, seg);
+			}
+		}
+		
+		if (provider != null && overlayBlock != null) {
+			if (standardOverlayTable != null) {
+				bi.addExtraSegment(new Segment(SegmentType.SEGMENT_TYPE_DATA, overlayBlock.getData().length, overlayBlock.getData(), -1, "overlay"));
+			} else {
+				for (Segment seg : HunkOverlayPayload.createSegments(overlayBlock, provider)) {
+					bi.addExtraSegment(seg);
+				}
 			}
 		}
 		
 		return bi;
 	}
 	
-	private static void addHunkRelocs(HunkRelocBlock[] relocBlocks, Segment seg, Segment[] allSegs) throws HunkParseError {
+	private static void addHunkRelocs(HunkRelocBlock[] relocBlocks, Segment seg, Map<Integer, Segment> segmentsByNum) throws HunkParseError {
 		for (HunkRelocBlock blk : relocBlocks) {
 			for (RelocData r : blk.getRelocs()) {
 				int hunkNum = r.getHunkNum();
 				Reloc[] offsets = r.getRelocs();
+				Segment toSeg = segmentsByNum.get(hunkNum);
 				
-				if (hunkNum >= allSegs.length) {
+				if (toSeg == null) {
 					throw new HunkParseError("Invalid hunk segment number");
 				}
-				
-				Segment toSeg = allSegs[hunkNum];
 				
 				List<Reloc> rl = new ArrayList<>();
 				rl.addAll(Arrays.asList(seg.getRelocations(toSeg)));
@@ -94,26 +119,11 @@ public final class BinFmtHunk {
 		}
 	}
 	
-	private static void addHunkSymbols(HunkSymbolBlock[] symbolBlocks, Segment seg, Segment[] allSegs) throws HunkParseError {
+	private static void addHunkSymbols(HunkSymbolBlock[] symbolBlocks, Segment seg) {
 		for(HunkSymbolBlock blk: symbolBlocks) {
 			for(SymbolData s : blk.getSymbols()) {
 				Symbol[] offsets = s.getSymbols();
-				int id = seg.getNum();
-				int hunkNum = 0;
-				
-				//traverse array backwards for last code or data hunk
-				for(int as = id; as > 0; as--) {
-					if((allSegs[as].getType() == SegmentType.SEGMENT_TYPE_CODE) || (allSegs[as].getType() == SegmentType.SEGMENT_TYPE_DATA)) {
-						hunkNum = as;
-						break;
-					}
-				}
-
-				if (hunkNum >= allSegs.length) {
-					throw new HunkParseError("Invalid hunk segment number");
-				}
-				
-				Segment toSeg = allSegs[hunkNum++];
+				Segment toSeg = seg;
 				
 				List<Symbol> sl = new ArrayList<>();
 				sl.addAll(Arrays.asList(seg.getSymbols(toSeg)));

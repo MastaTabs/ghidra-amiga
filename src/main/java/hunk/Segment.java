@@ -10,6 +10,7 @@ public class Segment {
 	private final SegmentType type;
 	private final int segSize;
 	private final byte[] data;
+	private final String customName;
 	private final HashMap<Segment, List<Reloc>> relocsList;
 	private final HashMap<Segment, List<Symbol>> symbolsList;
 	private int id;
@@ -17,10 +18,15 @@ public class Segment {
 	private HunkSegment segmentInfo;
 	
 	Segment(SegmentType type, int size, byte[] data, int num) {
+		this(type, size, data, num, null);
+	}
+	
+	Segment(SegmentType type, int size, byte[] data, int num, String customName) {
 		this.type = type;
 		this.segSize = size;
 		this.data = data;
 		this.num = num;
+		this.customName = customName;
 		segmentInfo = null;
 		
 		relocsList = new HashMap<>();
@@ -37,13 +43,16 @@ public class Segment {
 		return segSize;
 	}
 
-    byte[] getData() {
+    public byte[] getData() {
 		return data;
 	}
     
-    public String getName() {
-    	return ((segmentInfo == null) || (segmentInfo.getName() == null)) ? String.format("%s_%02d", type.toString(), id) : segmentInfo.getName();
-    }
+     public String getName() {
+     	if (customName != null) {
+     		return customName;
+     	}
+     	return ((segmentInfo == null) || (segmentInfo.getName() == null)) ? String.format("%s_%02d", type.toString(), id) : segmentInfo.getName();
+     }
 
     void setSegmentInfo(HunkSegment seg) {
     	segmentInfo = seg;

@@ -6,15 +6,32 @@ import java.util.List;
 import generic.stl.Pair;
 
 class HunkLoadSegFile {
+	private static class HunkSegmentEntry {
+		private final int hunkNum;
+		private final HunkHeaderBlock header;
+		private final List<HunkBlock> blocks;
+		
+		HunkSegmentEntry(int hunkNum, HunkHeaderBlock header, List<HunkBlock> blocks) {
+			this.hunkNum = hunkNum;
+			this.header = header;
+			this.blocks = blocks;
+		}
+	}
 
 	private final List<HunkSegment> segments;
+	private HunkOverlayBlock overlayBlock;
 	
 	HunkLoadSegFile() {
 		segments = new ArrayList<>();
+		overlayBlock = null;
 	}
 	
 	HunkSegment[] getSegments() {
 		return segments.toArray(HunkSegment[]::new);
+	}
+	
+	HunkOverlayBlock getOverlayBlock() {
+		return overlayBlock;
 	}
 	
 	void parseBlockFile(HunkBlockFile bf) throws HunkParseError {
@@ -31,23 +48,22 @@ class HunkLoadSegFile {
 		
 		boolean isUnit = (blocks.get(0).second.getHunkType() == HunkType.HUNK_UNIT) || (blocks.get(0).second.getHunkType() == HunkType.HUNK_CODE);
 		
-		HunkHeaderBlock hdr = null;
-		
-		if (!isUnit) {
-			hdr = (HunkHeaderBlock) blocks.get(0).second;
-			
-			if (hdr.getHunkType() != HunkType.HUNK_HEADER) {
-				throw new HunkParseError("No HEADER block found!");
-			}
+		if (isUnit) {
+			parseUnitBlocks(blocks);
+			return;
 		}
-
+		
+		parseLoadSegBlocks(blocks);
+	}
+	
+	private void parseUnitBlocks(List<Pair<Integer, HunkBlock>> blocks) throws HunkParseError {
 		List<List<HunkBlock>> first = new ArrayList<>();
 		List<HunkBlock> current = null;
 		
 		for (Pair<Integer, HunkBlock> pair : blocks) {
 			HunkBlock block = pair.second;
 			
-			if ((block instanceof HunkHeaderBlock) || (isUnit && (block instanceof HunkUnitBlock))) {
+			if (block instanceof HunkUnitBlock) {
 				continue;
 			}
 			
@@ -103,24 +119,93 @@ class HunkLoadSegFile {
 			}
 		}
 		
-		if (!isUnit && hdr.getHunkTable().length != second.size()) {
-			throw new HunkParseError("Can't match hunks to header");
-		}
-			
-		for (List<HunkBlock> l : second) {
+		for (int i = 0; i < second.size(); ++i) {
 			HunkSegment seg = new HunkSegment();
-			seg.parse(l);
+			seg.parse(second.get(i));
+			seg.setHunkNum(i);
 			segments.add(seg);
 		}
+	}
+	
+	private void parseLoadSegBlocks(List<Pair<Integer, HunkBlock>> blocks) throws HunkParseError {
+		List<HunkSegmentEntry> entries = new ArrayList<>();
+		HunkHeaderBlock currentHeader = null;
+		List<HunkBlock> currentBlocks = null;
+		int nextHunkNum = -1;
 		
-		if (!isUnit) {
-			int n = second.size();
+		for (Pair<Integer, HunkBlock> pair : blocks) {
+			HunkBlock block = pair.second;
 			
-			for (int i = 0; i < n; ++i) {
-				HunkSegment seg = segments.get(i);
-				seg.setSizeLongs(hdr.getHunkTable()[i]);
-				segments.set(i, seg);
+			if (block instanceof HunkHeaderBlock) {
+				validateHeaderFullyRead(currentHeader, nextHunkNum);
+				currentHeader = (HunkHeaderBlock) block;
+				currentBlocks = null;
+				nextHunkNum = currentHeader.getFirstHunk();
+				continue;
 			}
+			
+			if (block instanceof HunkOverlayBlock) {
+				overlayBlock = (HunkOverlayBlock) block;
+				validateHeaderFullyRead(currentHeader, nextHunkNum);
+				currentHeader = null;
+				currentBlocks = null;
+				nextHunkNum = -1;
+				continue;
+			}
+			
+			if (block.getHunkType() == HunkType.HUNK_END) {
+				currentBlocks = null;
+				continue;
+			}
+			
+			if (block.getHunkType() == HunkType.HUNK_BREAK) {
+				validateHeaderFullyRead(currentHeader, nextHunkNum);
+				currentHeader = null;
+				currentBlocks = null;
+				nextHunkNum = -1;
+				continue;
+			}
+			
+			if (currentHeader == null) {
+				throw new HunkParseError(String.format("Block %d found outside HUNK_HEADER", block.getHunkType().getValue()));
+			}
+			
+			if (!(block.isValidLoadsegBeginHunk() || block.isValidLoadsegExtraHunk())) {
+				throw new HunkParseError(String.format("Invalid block found: %d", block.getHunkType().getValue()));
+			}
+			
+			if (block.isValidLoadsegBeginHunk()) {
+				if (nextHunkNum > currentHeader.getLastHunk()) {
+					throw new HunkParseError("Too many hunks for HUNK_HEADER");
+				}
+ 				
+				currentBlocks = new ArrayList<>();
+				entries.add(new HunkSegmentEntry(nextHunkNum++, currentHeader, currentBlocks));
+			} else if (currentBlocks == null) {
+				throw new HunkParseError("Loadseg extra hunk found before segment start");
+			}
+			
+			currentBlocks.add(block);
+		}
+		
+		validateHeaderFullyRead(currentHeader, nextHunkNum);
+		
+		for (HunkSegmentEntry entry : entries) {
+			HunkSegment seg = new HunkSegment();
+			seg.parse(entry.blocks);
+			seg.setHunkNum(entry.hunkNum);
+			seg.setSizeLongs(entry.header.getHunkSize(entry.hunkNum));
+			segments.add(seg);
+		}
+	}
+	
+	private static void validateHeaderFullyRead(HunkHeaderBlock header, int nextHunkNum) throws HunkParseError {
+		if (header == null) {
+			return;
+		}
+		
+		if (nextHunkNum != header.getLastHunk() + 1) {
+			throw new HunkParseError("Can't match hunks to header");
 		}
 	}
 }
