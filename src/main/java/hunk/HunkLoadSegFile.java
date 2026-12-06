@@ -131,6 +131,10 @@ class HunkLoadSegFile {
 		List<HunkSegmentEntry> entries = new ArrayList<>();
 		HunkHeaderBlock currentHeader = null;
 		List<HunkBlock> currentBlocks = null;
+		List<HunkBlock> lastBlocks = null;
+		// debug blocks outside a hunk: SAS/C writes one before the first code hunk, gcc one
+		// after the last HUNK_END. LoadSeg skips them; we keep them with a neighbouring hunk.
+		List<HunkBlock> pending = new ArrayList<>();
 		int nextHunkNum = -1;
 		
 		for (Pair<Integer, HunkBlock> pair : blocks) {
@@ -181,11 +185,25 @@ class HunkLoadSegFile {
  				
 				currentBlocks = new ArrayList<>();
 				entries.add(new HunkSegmentEntry(nextHunkNum++, currentHeader, currentBlocks));
+				currentBlocks.add(block);
+				currentBlocks.addAll(pending);
+				pending.clear();
+				lastBlocks = currentBlocks;
+				continue;
 			} else if (currentBlocks == null) {
-				throw new HunkParseError("Loadseg extra hunk found before segment start");
+				if (block.getHunkType() == HunkType.HUNK_DEBUG) {
+					pending.add(block);
+				} else if (block.getHunkType() != HunkType.HUNK_SYMBOL) {
+					throw new HunkParseError("Loadseg extra hunk found before segment start");
+				}
+				// symbols outside a hunk (gcc's for its debug sections) have nothing to refer to
+				continue;
 			}
 			
 			currentBlocks.add(block);
+		}
+		if (!pending.isEmpty() && lastBlocks != null) {
+			lastBlocks.addAll(pending);
 		}
 		
 		validateHeaderFullyRead(currentHeader, nextHunkNum);

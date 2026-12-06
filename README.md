@@ -34,4 +34,12 @@ The FD/SFD files are read again every time the analyzer runs, so a library can b
 
 A file there replaces the bundled description of the same library. When a file changes, re-running the analyzer updates the library's block: functions are added, renamed and retyped, but names and signatures you set are kept, and the block grows if there is room below it. An FD file does not name its library, so `foo_lib.fd` is taken as foo.library, `foo_dev.fd` as foo.device and `foo_res.fd` as foo.resource. An FD whose `##base` matches a known library describes that library. A comment `* ==libname foo.device` names the library explicitly. A call through a known base to an offset the file does not describe gets a warning bookmark.
 
+## Debug information
+The loader reads the `HUNK_DEBUG` blocks of an executable (formats as described at https://amiga-dev.wikidot.com/file-format:hunk):
+
+- `LINE` (SAS/C, DICE, Devpac, BAsm, vasm `-linedebug`) and Devpac's compressed `HCLN`: source line numbers go into Ghidra's source map (Window > Source Files and Transforms, and the listing's "Source Map" field). A pre comment `Source: file.c` marks where each source file's code starts.
+- GNU `ZMAGIC` (gcc): the a.out symbol table adds labels for all text, data and bss symbols, including static ones that `HUNK_SYMBOL` lacks. With `-g`, its stabs add functions, static variables and source lines. Real names replace names the loader made up (`it_InitFunc_...`, `LIB_OPEN`, `LibFunc_...`).
+- SAS/C 6: `SRC6` (full debug information, `-d2` and up) names all functions of a unit, including static ones that `HUNK_SYMBOL` lacks; `SLIN` tells which source file (e.g. an included header) each `LINE` entry belongs to. `LINE` line numbers carry a stack offset in their top byte, which is masked off. The layouts were worked out with SAS/C 6.50's `dumpobj`; types, variables and locals in `SRC6` are not decoded yet.
+- Other formats (SAS/C `HEAD`, `OPTS`, SAS/C 5 `SRC `, Devpac `HEAD`, BAsm `ODEF`) are recognised and skipped. Debug blocks outside a hunk (SAS/C before the first hunk, gcc after the last) no longer stop loading.
+
 ## TODO

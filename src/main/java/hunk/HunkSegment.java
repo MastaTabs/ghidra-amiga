@@ -54,6 +54,21 @@ public class HunkSegment {
 		return (relocBlocks == null) ? null : relocBlocks.toArray(HunkRelocBlock[]::new);
 	}
 
+	/** @return the decoded HUNK_DEBUG blocks of this hunk, never null */
+	public List<DebugInfo> getDebugInfos() {
+		return (dbgInfos == null) ? List.of() : dbgInfos;
+	}
+
+	/** @return true for a code hunk, false for data or bss */
+	public boolean isCode() {
+		return getHunkType() == HunkType.HUNK_CODE;
+	}
+
+	/** @return true for a bss hunk */
+	public boolean isBss() {
+		return getHunkType() == HunkType.HUNK_BSS;
+	}
+
 	HunkSymbolBlock[] getSymbolBlocks() {
 		return (symbolBlocks == null) ? null : symbolBlocks.toArray(HunkSymbolBlock[]::new);
 	}
@@ -97,8 +112,7 @@ public class HunkSegment {
 				
 				dbgBlocks.add((HunkDebugBlock)block);
 				
-				ByteProvider provider = new ByteArrayProvider(((HunkDebugBlock)block).getData());
-				DebugInfo info = HunkDebug.decode(new BinaryReader(provider, false));
+				DebugInfo info = HunkDebug.decode(((HunkDebugBlock)block).getData());
 				
 				if (info != null) {
 					if (dbgInfos == null) {

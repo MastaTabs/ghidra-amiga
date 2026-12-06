@@ -199,6 +199,7 @@ public class AmigaHunkLoader extends AbstractLibrarySupportLoader {
 			AmigaUtils.setFunction(fpa, startAddr, "start", log);
 		
 		addSymbols(bi.getSegments(), fpa.getCurrentProgram().getSymbolTable(), addrs, fpa);
+		AmigaDebugInfo.apply(bi.getSegments(), addrs, fpa, log);
 		annotateStandardOverlay(bi, addrs, extraSegStart, fpa, log);
 	}
 

@@ -269,6 +269,12 @@ public class AmigaUtils {
 
 						setFunction(fpa, funcAddr_, name, log);
 						func = fpa.getFunctionAt(funcAddr_);
+						if (func == null) {
+							// e.g. the vector points into data: keep going with the other vectors
+							log.appendMsg(String.format("No function at library vector %d (%s)", i, funcAddr_));
+							i++;
+							continue;
+						}
 						func.setCustomVariableStorage(true);
 
 						params = new ArrayList<>();
