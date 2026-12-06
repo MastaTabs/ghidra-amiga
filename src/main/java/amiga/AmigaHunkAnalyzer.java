@@ -315,6 +315,7 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 
 		Knowledge k = new Knowledge(program, libs, libraryFactory);
 		k.seed(funcsList);
+		k.seedFields(funcsList);
 		k.ownLibraryFactory = ownLibraryFactory;
 		for (ResidentLibrary res : residents) {
 			if (!res.autoInit()) {
@@ -378,13 +379,14 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 			}
 		}
 		k.markupBaseVariables(log);
+		k.markupBaseFields(log);
 		k.describeOwnBaseStructures(log);
 		int a4Functions = storeSmallDataBase ? k.storeSmallDataBase(log) : 0;
 
 		String summary = String.format("%s: %d library calls resolved, %d guessed, %d ambiguous; %d library bases opened, " +
 				"%d devices opened, %d base variables (%d inferred from use), %d functions with known A6 on entry, small-data base %s (set in %d functions) (%d passes)",
 			getName(), k.resolvedSites.size(), k.guessed, k.ambiguous, k.openedBases.size(),
-			k.openedDevices.size(), k.baseVars.size() + k.smallDataVars.size(), k.inferredVars, k.entryA6.size(),
+			k.openedDevices.size(), k.baseVars.size() + k.smallDataVars.size() + k.fieldVars.size(), k.inferredVars, k.entryA6.size(),
 			k.a4Base != null ? String.format("A4=0x%08x", k.a4Base) : "unknown", a4Functions, Math.min(pass, MAX_PASSES));
 		log.appendMsg(summary);
 		Msg.info(this, summary);
@@ -1044,6 +1046,14 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 	record CallEvidence(int bias, Set<String> argRegs) {
 	}
 
+	/**
+	 * A field of a structure, e.g. {@code struct Global}'s UtilityBase: a base variable
+	 * wherever a pointer to such a structure is, found by the types of the program.
+	 * {@code struct} is the structure's data type path.
+	 */
+	record FieldKey(String struct, long offset) {
+	}
+
 	private static final class Knowledge {
 		final Program program;
 		final Map<String, AmigaLibrary> libs;
@@ -1057,6 +1067,11 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 		/** small-data variables (A4 relative) holding a library base, by displacement */
 		final Map<Long, AmigaLibrary> smallDataVars = new LinkedHashMap<>();
 		final Set<Long> conflictSmallData = new HashSet<>();
+		/** structure fields holding a library base */
+		final Map<FieldKey, AmigaLibrary> fieldVars = new LinkedHashMap<>();
+		final Set<FieldKey> conflictFields = new HashSet<>();
+		/** fields whose name or type says which library they hold; created on first use */
+		final Map<FieldKey, FdLibFunctions> fieldSeeds = new HashMap<>();
 		/** calls through a known base to an offset its FD/SFD file does not describe */
 		final Map<Address, String> missingFunctions = new LinkedHashMap<>();
 		/** functions entered with a known library base in A6 */
@@ -1128,6 +1143,62 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 					}
 				}
 			}
+		}
+
+		/**
+		 * Fields named like a library's base variable (e.g. "UtilityBase") or typed as a
+		 * pointer to a library's base structure (e.g. "struct DosLibrary *").
+		 */
+		void seedFields(FdFunctionsInLibs funcsList) {
+			Map<String, FdLibFunctions> byVar = new HashMap<>();
+			Map<String, FdLibFunctions> byStruct = new HashMap<>();
+			for (FdLibFunctions fd : funcsList.getAllFunctionTables()) {
+				if (fd.getBaseVarName() != null) {
+					byVar.putIfAbsent(fd.getBaseVarName(), fd);
+				}
+				String type = fd.getBaseType();
+				if (type != null) {
+					String name = type.replace("struct", "").replace("*", "").trim();
+					if (!name.equals("Library") && !name.isEmpty()) {
+						byStruct.putIfAbsent(name, fd);
+					}
+				}
+			}
+			var it = program.getDataTypeManager().getAllStructures();
+			while (it.hasNext()) {
+				Structure struct = it.next();
+				for (DataTypeComponent c : struct.getDefinedComponents()) {
+					if (c.getLength() != 4) {
+						continue;
+					}
+					FdLibFunctions fd = null;
+					if (c.getFieldName() != null) {
+						fd = byVar.get(c.getFieldName().replaceFirst("^_+", ""));
+					}
+					if (fd == null && pointee(c.getDataType()) instanceof Structure target) {
+						fd = byStruct.get(target.getName());
+					}
+					if (fd != null) {
+						fieldSeeds.put(new FieldKey(struct.getPathName(), c.getOffset()), fd);
+					}
+				}
+			}
+		}
+
+		/** @return the library in this field, if known */
+		AmigaLibrary fieldLibrary(FieldKey key) {
+			AmigaLibrary lib = fieldVars.get(key);
+			if (lib == null && !conflictFields.contains(key)) {
+				FdLibFunctions fd = fieldSeeds.get(key);
+				if (fd != null && (lib = ensureLibrary(fd)) != null) {
+					recordField(key, lib);
+				}
+			}
+			return lib;
+		}
+
+		void recordField(FieldKey key, AmigaLibrary lib) {
+			changed |= record(fieldVars, conflictFields, key, lib);
 		}
 
 		void startPass() {
@@ -1208,6 +1279,7 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 					key = toAddress(a4Base + disp);
 				}
 				if (key instanceof Address a ? (baseVars.containsKey(a) || conflictVars.contains(a))
+						: key instanceof FieldKey f ? (fieldVars.containsKey(f) || conflictFields.contains(f))
 						: (smallDataVars.containsKey(key) || conflictSmallData.contains(key))) {
 					continue;
 				}
@@ -1242,6 +1314,8 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 				}
 				if (key instanceof Address a) {
 					recordVar(a, lib);
+				} else if (key instanceof FieldKey f) {
+					recordField(f, lib);
 				} else {
 					recordSmallDataVar((Long) key, lib);
 				}
@@ -1556,6 +1630,30 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 			}
 		}
 
+		/** Name and type structure fields found to hold a library base, unless they are defined. */
+		void markupBaseFields(MessageLog log) {
+			for (var e : fieldVars.entrySet()) {
+				FieldKey key = e.getKey();
+				AmigaLibrary lib = e.getValue();
+				if (!(program.getDataTypeManager().getDataType(key.struct()) instanceof Structure struct) ||
+					key.offset() + 4 > struct.getLength()) {
+					continue;
+				}
+				DataTypeComponent c = struct.getComponentContaining((int) key.offset());
+				boolean undefined = c == null || (Undefined.isUndefined(c.getDataType()) && c.getFieldName() == null);
+				if (!undefined || (c != null && c.getOffset() != key.offset())) {
+					continue;
+				}
+				try {
+					DataType ptr = lib.getBaseStruct() != null ? new PointerDataType(lib.getBaseStruct()) : PointerDataType.dataType;
+					struct.replaceAtOffset((int) key.offset(), ptr, 4, lib.getBaseVarName(), null);
+				} catch (Exception ex) {
+					log.appendMsg(String.format("Could not mark up library base field %s+%d: %s", key.struct(), key.offset(),
+						ex.getMessage()));
+				}
+			}
+		}
+
 		/** Label and type the global variables found to hold a library base. */
 		void markupBaseVariables(MessageLog log) {
 			SymbolTable st = program.getSymbolTable();
@@ -1598,6 +1696,21 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 		}
 	}
 
+	/** @return the structure a pointer type points to (through typedefs), or null */
+	static DataType pointee(DataType dt) {
+		while (dt instanceof ghidra.program.model.data.TypeDef td) {
+			dt = td.getBaseDataType();
+		}
+		if (!(dt instanceof ghidra.program.model.data.Pointer p) || p.getDataType() == null) {
+			return null;
+		}
+		dt = p.getDataType();
+		while (dt instanceof ghidra.program.model.data.TypeDef td) {
+			dt = td.getBaseDataType();
+		}
+		return dt;
+	}
+
 	/**
 	 * Constant propagation over one function that follows library bases through registers,
 	 * global variables and OpenLibrary() results, and marks up library calls.
@@ -1606,8 +1719,10 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 		private final Program program;
 		private final Knowledge k;
 		private final Address entry;
-		private final Register a0, a1, a4, a6, d0;
+		private final Register a0, a1, a4, a6, d0, sp;
 		private boolean entryHandled;
+		/** offset of SP from its value at entry, at the instructions visited */
+		private final Map<Address, Long> spOffsets = new HashMap<>();
 
 		// state of the current instruction
 		private AmigaLibrary loadedLib;
@@ -1632,6 +1747,7 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 			a4 = program.getRegister("A4");
 			a6 = program.getRegister("A6");
 			d0 = program.getRegister("D0");
+			sp = program.getCompilerSpec().getStackPointer();
 		}
 
 		private AmigaLibrary libraryIn(VarnodeContext context, Register reg) {
@@ -1651,6 +1767,11 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 			ioRequest = null;
 			ioRequestVar = null;
 			writes.clear();
+
+			Varnode spValue = context.getRegisterVarnodeValue(sp);
+			if (spValue != null && context.isStackSymbolicSpace(spValue)) {
+				spOffsets.put(instr.getMinAddress(), (long) (int) spValue.getOffset());
+			}
 
 			if (!entryHandled) {
 				entryHandled = true;
@@ -1739,6 +1860,14 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 					// absolute source operand
 					for (Address addr : absoluteOperandAddresses(instr, 0)) {
 						AmigaLibrary lib = k.baseVars.get(addr);
+						if (lib != null) {
+							loadedLib = lib;
+						}
+					}
+					// a field of a structure whose type is known
+					FieldKey field = fieldOf(context, instr, 0);
+					if (field != null) {
+						AmigaLibrary lib = k.fieldLibrary(field);
 						if (lib != null) {
 							loadedLib = lib;
 						}
@@ -1869,14 +1998,231 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 			return stored;
 		}
 
-		/** @return the variable an absolute or (d16,A4) operand refers to, or null */
+		/** @return the variable an absolute, (d16,A4) or structure field operand refers to, or null */
 		private Object operandVariable(Instruction instr, int op) {
 			Long disp = smallDataDisplacement(instr, op);
 			if (disp != null) {
 				return k.a4Base != null ? k.toAddress(k.a4Base + disp) : disp;
 			}
 			List<Address> addrs = absoluteOperandAddresses(instr, op);
-			return addrs.size() == 1 ? addrs.get(0) : null;
+			if (addrs.size() == 1) {
+				return addrs.get(0);
+			}
+			return fieldOf(null, instr, op);
+		}
+
+		// ---- structure fields
+
+		/** an (d16,An) or (An) memory operand */
+		private record MemOperand(Register base, long disp) {
+		}
+
+		private MemOperand memOperand(Instruction instr, int op) {
+			if (instr.getNumOperands() <= op) {
+				return null;
+			}
+			Object[] objs = instr.getOpObjects(op);
+			if (objs.length == 2 && objs[0] instanceof Scalar d && objs[1] instanceof Register reg &&
+				(isAddressRegister(reg) || reg.equals(sp))) {
+				return new MemOperand(reg, d.getSignedValue());
+			}
+			if (objs.length == 1 && objs[0] instanceof Register reg && (isAddressRegister(reg) || reg.equals(sp)) &&
+				instr.getDefaultOperandRepresentation(op).startsWith("(")) {
+				return new MemOperand(reg, 0);
+			}
+			return null;
+		}
+
+		/**
+		 * @param context the state at {@code instr}, or null
+		 * @return the structure field operand {@code op} of {@code instr} accesses, if the
+		 *         type its base register points to is known
+		 */
+		private FieldKey fieldOf(VarnodeContext context, Instruction instr, int op) {
+			MemOperand mem = memOperand(instr, op);
+			if (mem == null || mem.base().equals(a4) || mem.base().equals(sp)) {
+				return null;
+			}
+			Structure struct = structIn(context, instr, mem.base(), 0);
+			return struct != null ? fieldKey(struct, mem.disp()) : null;
+		}
+
+		/** @return the key of the field at {@code offset}, inside nested structures */
+		private FieldKey fieldKey(Structure struct, long offset) {
+			for (int depth = 0; depth < 8; depth++) {
+				if (offset < 0 || offset >= struct.getLength()) {
+					return null;
+				}
+				DataTypeComponent c = struct.getComponentContaining((int) offset);
+				DataType dt = c != null ? c.getDataType() : null;
+				while (dt instanceof ghidra.program.model.data.TypeDef td) {
+					dt = td.getBaseDataType();
+				}
+				if (!(dt instanceof Structure inner) || c.isBitFieldComponent()) {
+					break;
+				}
+				offset -= c.getOffset();
+				struct = inner;
+			}
+			return new FieldKey(struct.getPathName(), offset);
+		}
+
+		/** @return the structure the pointer field at {@code offset} points to, or null */
+		private Structure fieldPointee(Structure struct, long offset) {
+			if (struct == null || offset < 0 || offset >= struct.getLength()) {
+				return null;
+			}
+			DataTypeComponent c = struct.getComponentContaining((int) offset);
+			if (c == null) {
+				return null;
+			}
+			DataType dt = c.getDataType();
+			while (dt instanceof ghidra.program.model.data.TypeDef td) {
+				dt = td.getBaseDataType();
+			}
+			if (dt instanceof Structure inner && c.getOffset() != offset) {
+				return fieldPointee(inner, offset - c.getOffset());
+			}
+			return c.getOffset() == offset && pointee(dt) instanceof Structure target ? target : null;
+		}
+
+		/**
+		 * @param context the state at {@code at}, or null
+		 * @return the structure {@code reg} points to before {@code at}: from the function's
+		 *         parameter types, or from where the pointer was loaded (a typed global or
+		 *         small-data variable, a stack parameter, a pointer field of a structure)
+		 */
+		private Structure structIn(VarnodeContext context, Instruction at, Register reg, int depth) {
+			if (depth > 4) {
+				return null;
+			}
+			Function func = program.getFunctionManager().getFunctionContaining(at.getMinAddress());
+			if (context != null) {
+				// still the value it had on entry, on every path here
+				Varnode v = context.getRegisterVarnodeValue(reg);
+				if (v != null && context.isSymbol(v) && !context.isStackSymbolicSpace(v) && v.getOffset() == 0) {
+					Register entryReg = program.getRegister(v.getAddress().getAddressSpace().getName());
+					if (entryReg != null) {
+						return parameterStruct(func, entryReg);
+					}
+				}
+			}
+			Instruction p = at;
+			Long slot = null; // following a value kept in a local stack slot instead of reg
+			for (int i = 0; i < 64; i++) {
+				Instruction prev = p.getPrevious();
+				if (prev == null || !p.getMinAddress().equals(prev.getFallThrough())) {
+					// start of the flow: the function entry gets its value from the caller
+					return slot == null && func != null && p.getMinAddress().equals(func.getEntryPoint())
+							? parameterStruct(func, reg)
+							: null;
+				}
+				p = prev;
+				if (slot != null) {
+					MemOperand dst = memOperand(p, 1);
+					Long spOffset = spOffsets.get(p.getMinAddress());
+					if (dst != null && dst.base().equals(sp) && spOffset != null && spOffset + dst.disp() == slot) {
+						if (!isMoveLong(p.getMnemonicString().toLowerCase())) {
+							return null;
+						}
+						Register src = singleRegister(p, 0);
+						if (src == null) {
+							return sourceStruct(func, p, depth);
+						}
+						reg = src;
+						slot = null;
+					}
+					continue;
+				}
+				if (p.getFlowType().isCall() && isScratch(reg)) {
+					return null; // the call may have changed it
+				}
+				if (!writesRegister(p, reg)) {
+					continue;
+				}
+				if (!isMoveLong(p.getMnemonicString().toLowerCase())) {
+					return null;
+				}
+				Register src = singleRegister(p, 0);
+				if (src != null) {
+					reg = src;
+					continue;
+				}
+				MemOperand mem = memOperand(p, 0);
+				Long spOffset = spOffsets.get(p.getMinAddress());
+				if (mem != null && mem.base().equals(sp) && spOffset != null && spOffset + mem.disp() < 0) {
+					slot = spOffset + mem.disp(); // a local: find where it was stored
+					continue;
+				}
+				return sourceStruct(func, p, depth);
+			}
+			return null;
+		}
+
+		/**
+		 * @return the structure the pointer that {@code p} loads (its operand 0) points to:
+		 *         a typed global or small-data variable, a stack parameter, a pointer field
+		 */
+		private Structure sourceStruct(Function func, Instruction p, int depth) {
+			List<Address> abs = absoluteOperandAddresses(p, 0);
+			if (abs.size() == 1) {
+				return dataStruct(abs.get(0));
+			}
+			MemOperand mem = memOperand(p, 0);
+			if (mem == null) {
+				return null;
+			}
+			if (mem.base().equals(a4)) {
+				if (k.a4Base != null) {
+					return dataStruct(k.toAddress(k.a4Base + mem.disp()));
+				}
+				for (Reference r : p.getOperandReferences(0)) {
+					if (r.isMemoryReference()) {
+						return dataStruct(r.getToAddress());
+					}
+				}
+				return null;
+			}
+			if (mem.base().equals(sp)) {
+				Long spOffset = spOffsets.get(p.getMinAddress());
+				return spOffset != null ? stackParameterStruct(func, spOffset + mem.disp()) : null;
+			}
+			return fieldPointee(structIn(null, p, mem.base(), depth + 1), mem.disp());
+		}
+
+		private boolean isScratch(Register reg) {
+			String n = reg.getName().toUpperCase();
+			return n.equals("D0") || n.equals("D1") || n.equals("A0") || n.equals("A1");
+		}
+
+		private Structure parameterStruct(Function func, Register reg) {
+			if (func == null) {
+				return null;
+			}
+			for (var param : func.getParameters()) {
+				Register r = param.getRegister();
+				if (r != null && (r.equals(reg) || reg.contains(r) || r.contains(reg))) {
+					return pointee(param.getDataType()) instanceof Structure s ? s : null;
+				}
+			}
+			return null;
+		}
+
+		private Structure stackParameterStruct(Function func, long offset) {
+			if (func == null) {
+				return null;
+			}
+			for (var param : func.getParameters()) {
+				if (param.isStackVariable() && param.getStackOffset() == offset) {
+					return pointee(param.getDataType()) instanceof Structure s ? s : null;
+				}
+			}
+			return null;
+		}
+
+		private Structure dataStruct(Address addr) {
+			Data data = program.getListing().getDataAt(addr);
+			return data != null && pointee(data.getDataType()) instanceof Structure s ? s : null;
 		}
 
 		/**
@@ -1983,6 +2329,10 @@ public class AmigaHunkAnalyzer extends AbstractAnalyzer {
 						} else {
 							k.recordSmallDataVar(disp, lib);
 						}
+					}
+					FieldKey field = fieldOf(context, instr, 1);
+					if (field != null) {
+						k.recordField(field, lib);
 					}
 					Register dst = singleRegister(instr, 1);
 					if (dst != null && sourceRegLib == null) {
