@@ -102,8 +102,15 @@ public class HunkDebugTest {
 		assertEquals(0x100, src6.getBaseOffset());
 		assertEquals(0x80, src6.getCodeSize());
 		assertEquals(2, src6.getFunctions().size());
-		assertEquals(new HunkDebugSrc6.Function("first", 0x10, 10, 14), src6.getFunctions().get(0));
-		assertEquals(new HunkDebugSrc6.Function("second", 0x40, 20, 120), src6.getFunctions().get(1));
+		assertFunction(src6.getFunctions().get(0), "first", 0x10, 10, 14);
+		assertFunction(src6.getFunctions().get(1), "second", 0x40, 20, 120);
+	}
+
+	private static void assertFunction(HunkDebugSrc6.Function f, String name, long offset, int first, int last) {
+		assertEquals(name, f.name());
+		assertEquals(offset, f.codeOffset());
+		assertEquals(first, f.firstLine());
+		assertEquals(last, f.lastLine());
 	}
 
 	@Test

@@ -51,6 +51,9 @@ final class AmigaDebugInfo {
 	private int labels;
 	private int functions;
 	private final Set<String> formats = new LinkedHashSet<>();
+	private record Src6Unit(HunkDebugSrc6 info, Address base, int size) {
+	}
+	private final List<Src6Unit> src6Units = new ArrayList<>();
 
 	private AmigaDebugInfo(FlatProgramAPI fpa, MessageLog log) {
 		this.fpa = fpa;
@@ -77,6 +80,7 @@ final class AmigaDebugInfo {
 						d.addLines(line, findSlin(info.getDebugInfos(), line), base, seg.getSize());
 					} else if (dbg instanceof HunkDebugSrc6 src6) {
 						d.addFunctions(src6, base, seg.getSize());
+						d.src6Units.add(new Src6Unit(src6, base, seg.getSize()));
 					} else if (dbg instanceof HunkDebugStabs stabs) {
 						d.addStabs(stabs, segs, addrs);
 					}
@@ -90,6 +94,18 @@ final class AmigaDebugInfo {
 			return;
 		}
 		int mapped = d.buildSourceMap();
+		if (!d.src6Units.isEmpty()) {
+			AmigaSrc6Types types = new AmigaSrc6Types(d.program);
+			for (Src6Unit u : d.src6Units) {
+				try {
+					types.apply(u.info(), u.base(), u.size());
+				} catch (Exception e) {
+					log.appendMsg(String.format("SAS/C types of %s not applied: %s", u.info().getSourceFile(), e));
+				}
+			}
+			log.appendMsg(String.format("SAS/C debug info: %d data types, %d typed globals, %d function signatures, %d stack locals",
+				types.types, types.globals, types.signatures, types.locals));
+		}
 		log.appendMsg(String.format("Debug info (%s): %d source lines in %d files, %d labels, %d functions",
 			String.join(", ", d.formats), mapped, d.program.getSourceFileManager().getMappedSourceFiles().size(),
 			d.labels, d.functions));

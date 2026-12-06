@@ -89,18 +89,7 @@ class HunkDebug {
 
 	/**
 	 * SAS/C 6 full debug information: base offset, "SRC6", code size, symbol size, name
-	 * length in bytes, name, then the symbol data. The symbol data starts with the offsets of
-	 * the global info header (GIH) and of the string table, the string table length and the
-	 * version ("ver6.00"). The GIH is a flag byte (bit 0: function list; bits 1-4: tags,
-	 * typedefs, statics, externs lists), the function count, and one offset per list. The
-	 * function map follows: per function a flag byte, the offset of its FUNC record, a long
-	 * (block) if flag bit 7 is set, the first line as a word, and the last line as a word if
-	 * flag bit 6 is set, else as the first line plus the low 6 flag bits.
-	 * A FUNC record: two flag bytes, the name's string offset, a typedef reference if bit 1
-	 * of the first flag byte is set, else an aggregate reference if bit 0 of the second is
-	 * set, then attributes, the code offset (from the unit's base), the frame offset, the
-	 * parameter size, and the integer and floating point register masks.
-	 * (Layouts from SAS/C 6.50's dumpobj.)
+	 * length in bytes, name, then the symbol data (see {@link Src6Reader}).
 	 */
 	private static HunkDebugSrc6 decodeSrc6(ByteBuffer buf) {
 		long base = buf.getInt(0) & 0xffffffffL;
@@ -114,59 +103,9 @@ class HunkDebug {
 			len++;
 		}
 		HunkDebugSrc6 info = new HunkDebugSrc6(new String(nb, 0, len, StandardCharsets.ISO_8859_1), base, codeSize);
-
 		ByteBuffer sym = buf.slice(20 + nameLen, Math.min(symSize, buf.capacity() - 20 - nameLen));
-		int gih = sym.getInt(0);
-		int strtab = sym.getInt(4);
-		int strlen = sym.getInt(8);
-		int flags = sym.get(gih) & 0xff;
-		if ((flags & 1) == 0) {
-			return info; // no functions
-		}
-		int count = sym.getShort(gih + 1) & 0xffff;
-		int p = gih + 3 + 4 * Integer.bitCount(flags & 0x1e);
-		for (int i = 0; i < count; i++) {
-			int mapFlags = sym.get(p) & 0xff;
-			int func = sym.getInt(p + 1);
-			p += 5;
-			if ((mapFlags & 0x80) != 0) {
-				p += 4; // first block
-			}
-			int first = sym.getShort(p) & 0xffff;
-			p += 2;
-			int last;
-			if ((mapFlags & 0x40) != 0) {
-				last = sym.getShort(p) & 0xffff;
-				p += 2;
-			} else {
-				last = first + (mapFlags & 0x3f);
-			}
-			int f0 = sym.get(func) & 0xff;
-			int f1 = sym.get(func + 1) & 0xff;
-			String name = cString(sym, strtab + sym.getInt(func + 2), strtab + strlen);
-			int q = func + 6;
-			if ((f0 & 2) != 0 || (f1 & 1) != 0) {
-				q += 4; // typedef or aggregate reference
-			}
-			long codeOffset = sym.getInt(q + 4) & 0xffffffffL; // after the attributes
-			if (name != null && !name.isEmpty()) {
-				info.add(new HunkDebugSrc6.Function(name, codeOffset, first, last));
-			}
-		}
+		new Src6Reader(sym).read(info);
 		return info;
-	}
-
-	private static String cString(ByteBuffer buf, int start, int limit) {
-		if (start < 0 || start >= Math.min(limit, buf.capacity())) {
-			return null;
-		}
-		int e = start;
-		while (e < Math.min(limit, buf.capacity()) && buf.get(e) != 0) {
-			e++;
-		}
-		byte[] b = new byte[e - start];
-		buf.get(start, b);
-		return new String(b, StandardCharsets.ISO_8859_1);
 	}
 
 	/**
