@@ -39,6 +39,7 @@ import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.ReferenceManager;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.util.CodeUnitInsertionException;
+import ghidra.util.SystemUtilities;
 import ghidra.util.exception.DuplicateNameException;
 import ghidra.util.exception.InvalidInputException;
 import structs.CopperInst;
@@ -223,7 +224,7 @@ public class AmigaUtils {
 						if(funcsList.findLibIndex(libName) != -1)
 							funcTable = funcsList.getFunctionTableByLib(libName);
 
-						if(funcTable == null && !askedForFd && i >= 4) {
+						if(funcTable == null && !askedForFd && i >= 4 && !SystemUtilities.isInHeadlessMode()) {
 							TimeUnit.SECONDS.sleep(1);
 							if (OptionDialog.YES_OPTION == OptionDialog.showYesNoDialogWithNoAsDefaultButton(null,
 									"Question", String.format("Do you have %s.sfd file for this library?", rt_Name))) {

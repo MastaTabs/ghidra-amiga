@@ -10,4 +10,28 @@ see https://github.com/astrelsky/vscode-ghidra-skeleton
 ## Debugging
 - start Ghidra; add `dist/ghidra_12.0.1_PUBLIC_20260128_ghidra-amiga.zip` as Plugin, restart, Install Extension ...
 
+## Library call analysis
+The "Amiga Library Calls" analyzer resolves `jsr -x(a6)` style calls by tracking which library base each register holds:
+
+- Each library gets a memory block named after it (e.g. `dos_library`) laid out like the real library: the jump table below the base address, the library structure (e.g. `DosLibrary`) at the base. A register holding that base address resolves calls through any address register.
+- Bases come from `AbsExecBase` (address 4), `OpenLibrary()`/`OldOpenLibrary()`/`OpenResource()` with a constant name, `OpenLibrary()` wrappers (name in a register or on the stack), and variables the base was stored to (absolute or A4-relative small data). Variables are labelled (`DOSBase`, ...) and typed; existing symbols such as `_DOSBase` are used as well.
+- Devices with a description (timer, input, console, ramdrive) are tracked through `OpenDevice()`: the base it stores in `io_Device` is followed for IORequests in data/BSS, on the stack, or reached through a pointer variable (e.g. the result of `CreateIORequest()`). Device blocks also get the standard `BeginIO`/`AbortIO` vectors.
+- In a library or device binary, its own vector functions run with A6 = its own base and the init function with D0 = its base and A6 = SysBase. The vectors come from the RomTag's auto-init table, or, without auto-init, from the `MakeLibrary()` call in the `rt_Init` code. Calls through its own base go straight to the implementing functions, and library bases the code saves in its own base (e.g. SysBase, DOSBase) become named fields of the base structure (`BaseLib`).
+- A function whose callers all pass the same base in A6 starts with that base in A6; small-data programs get the startup code's A4 value at each function entry.
+- For small-data programs the learned A4 value is stored as the register value of A4 in the functions that use it (as with "Set Register Values"), so the decompiler shows A4-relative globals by name. An A4 value that is already set to something else is left alone.
+- If a variable is never seen being stored, its library is inferred from the offsets called through it and the argument registers set up for those calls.
+- Code that belongs to no function (e.g. reached only through jump tables) is analyzed as well.
+- Calls whose base stays unknown are guessed only if one library fits; the rest are bookmarked (category "Amiga Library Calls") with the candidates.
+
+Options: one checkbox per library (exec and dos by default), "Auto-detect used libraries" (libraries named in the program, by symbol or inferred from use), "Guess library of unresolved A6 calls" and "Set small-data base register A4". Library blocks created by older versions of the extension do not have a base address; delete them and re-run the analyzer.
+
+### Libraries unknown at import time
+
+The FD/SFD files are read again every time the analyzer runs, so a library can be added to an already imported program:
+
+- Run the script `AmigaAddFdFile.java` (category Amiga) and pick the `.fd` or `.sfd` file. It adds the file to the program's analyzer option "Additional FD/SFD files" and re-runs the analyzer.
+- Or enter files and directories (separated by `;`) in that option yourself and run *Analysis > One Shot > Amiga Library Calls*.
+
+A file there replaces the bundled description of the same library. When a file changes, re-running the analyzer updates the library's block: functions are added, renamed and retyped, but names and signatures you set are kept, and the block grows if there is room below it. An FD file does not name its library, so `foo_lib.fd` is taken as foo.library, `foo_dev.fd` as foo.device and `foo_res.fd` as foo.resource. An FD whose `##base` matches a known library describes that library. A comment `* ==libname foo.device` names the library explicitly. A call through a known base to an offset the file does not describe gets a warning bookmark.
+
 ## TODO
